@@ -250,6 +250,27 @@ get_gateway_pid() {
 }
 
 # ============================================
+# macOS launchd plist Helpers
+# ============================================
+
+# Workaround upstream issue openclaw#40659: on Darwin, `openclaw gateway
+# install` may write a launchd plist whose ProgramArguments contains a
+# bare `node` string instead of an absolute path. Under launchd's minimal
+# environment, bare `node` fails to resolve and the service won't spawn.
+# This helper rewrites the bare entry to the absolute path of the Node
+# binary on PATH.
+fix_plist_node_path_darwin() {
+    [[ "${OS}" == "darwin" ]] || return 0
+    [[ -f "${PLIST_PATH}" ]] || return 0
+    local node_path
+    node_path=$(command -v node 2>/dev/null) || return 0
+    if grep -q '<string>node</string>' "${PLIST_PATH}"; then
+        state_log "🟡 YELLOW" "REGEN: Rewriting bare 'node' in plist to ${node_path}"
+        run_cmd sed_inplace "s|<string>node</string>|<string>${node_path}</string>|" "${PLIST_PATH}"
+    fi
+}
+
+# ============================================
 # Sudo Detection
 # ============================================
 
@@ -477,6 +498,7 @@ do_regen() {
         darwin)
             if [[ -f "${PLIST_PATH}" ]]; then
                 state_log "🟢 GREEN" "REGEN: launchd plist present at ${PLIST_PATH}"
+                fix_plist_node_path_darwin
             else
                 state_log "🟡 YELLOW" "REGEN: plist not found — launchctl bootstrap will fail"
             fi
