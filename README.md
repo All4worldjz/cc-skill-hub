@@ -6,7 +6,7 @@ A collection of operational skills (runbooks) for OpenClaw gateway management.
 
 | Skill | Description |
 |-------|-------------|
-| [openclaw-safe-upgrade](./openclaw-safe-upgrade/) | Safe upgrade with state machine model, checkpoint recovery, color-coded states |
+| [openclaw-safe-upgrade](./openclaw-safe-upgrade/) | Safe upgrade with state machine model, checkpoint recovery, color-coded states, dry-run, target-version/channel selection, changelog window, backup retention, configurable health threshold. Linux + macOS first-class. |
 | [openclaw-plugin-channel-recovery](./openclaw-plugin-channel-recovery/) | Multi-channel deployment and recovery runbook |
 | [backup-openclaw](./backup-openclaw/) | Backup/restore procedures for remote OpenClaw servers |
 
