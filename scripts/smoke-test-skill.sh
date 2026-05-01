@@ -306,8 +306,14 @@ fi
 # Check for proper variable expansion (using ${VAR} not $VAR in complex contexts)
 # Note: This is a lightweight check, not a comprehensive shell syntax validator
 BAD_VAR_PATTERN='\$[A-Z_][A-Z_0-9]*[^A-Z_0-9}]'
-if grep -E "${BAD_VAR_PATTERN}" "${SKILL_FILE}" 2>/dev/null | grep -v '\${' | grep -v "^#" | grep -v "openclaw" | head -3 > /dev/null 2>&1; then
+BAD_VARS=$(grep -nE "${BAD_VAR_PATTERN}" "${SKILL_FILE}" 2>/dev/null \
+    | grep -v '\${' \
+    | grep -v "^[0-9]*:#" \
+    | grep -v "openclaw" \
+    | head -3)
+if [ -n "${BAD_VARS}" ]; then
     echo -e "${YELLOW}[WARN]${NC} Some variables may need braced expansion for safety"
+    echo "${BAD_VARS}" | sed 's/^/    /'
     ((WARN_COUNT++))
 else
     echo -e "${GREEN}[PASS]${NC} Proper variable expansion patterns"
