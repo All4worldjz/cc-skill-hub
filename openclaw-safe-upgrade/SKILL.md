@@ -94,8 +94,8 @@ Save as `openclaw-upgrade` and make executable:
 
 ```bash
 #!/bin/bash
-# OpenClaw Safe Upgrade - State Machine v2
-# Tested on: Linux (systemd), macOS (launchd)
+# OpenClaw Safe Upgrade - State Machine v3
+# Cross-platform: Linux (systemd) + macOS (launchd) as peer first-class platforms
 
 set -euo pipefail
 
@@ -103,6 +103,74 @@ set -euo pipefail
 OPENCLAW_DIR="${HOME}/.openclaw"
 STATE_FILE="${OPENCLAW_DIR}/.upgrade-state"
 LOG_FILE="${OPENCLAW_DIR}/upgrade.log"
+PLIST_PATH="${HOME}/Library/LaunchAgents/ai.openclaw.gateway.plist"
+
+# v3 flags (set by CLI parser; defaults below)
+DRY_RUN="${DRY_RUN:-0}"
+NON_INTERACTIVE="${NON_INTERACTIVE:-0}"
+TARGET_VERSION="${TARGET_VERSION:-}"
+CHANNEL="${CHANNEL:-stable}"
+RETAIN_DAYS="${RETAIN_DAYS:-7}"
+MIN_HEALTH_PASS="${MIN_HEALTH_PASS:-4}"
+
+# Platform detection — set OS before any service-manager call.
+case "$(uname -s)" in
+    Linux)  OS=linux ;;
+    Darwin) OS=darwin ;;
+    *) echo "🔴 RED Unsupported OS: $(uname -s)" >&2; exit 1 ;;
+esac
+
+# Re-route state file in dry-run so real state isn't clobbered
+if [[ "${DRY_RUN}" == "1" ]]; then
+    STATE_FILE="${STATE_FILE}.dryrun"
+fi
+
+# ============================================
+# Cross-Platform Shell Helpers
+# ============================================
+
+stat_size() {
+    case "${OS}" in
+        linux)  stat -c%s "$1" 2>/dev/null ;;
+        darwin) stat -f%z "$1" 2>/dev/null ;;
+    esac
+}
+
+stat_mtime() {
+    case "${OS}" in
+        linux)  stat -c%Y "$1" 2>/dev/null ;;
+        darwin) stat -f%m "$1" 2>/dev/null ;;
+    esac
+}
+
+sed_inplace() {
+    # $1 = sed expression, $2 = file
+    case "${OS}" in
+        linux)  sed -i "$1" "$2" ;;
+        darwin) sed -i '' "$1" "$2" ;;
+    esac
+}
+
+with_timeout() {
+    # $1 = seconds, rest = command
+    local secs="$1"; shift
+    if command -v timeout &>/dev/null; then
+        timeout "${secs}" "$@"
+    elif command -v gtimeout &>/dev/null; then
+        gtimeout "${secs}" "$@"
+    else
+        "$@"
+    fi
+}
+
+# Run a destructive command, but skip in dry-run mode
+run_cmd() {
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        log "[dry-run] would run: $*"
+        return 0
+    fi
+    "$@"
+}
 
 # ============================================
 # Logging with State Indicators
@@ -148,34 +216,37 @@ get_prev_version() {
 }
 
 # ============================================
-# Process Detection (Fixed for SSH)
+# Process Detection (cross-platform; SSH-safe)
 # ============================================
 
-# IMPORTANT: pgrep -f "openclaw" catches SSH subprocess
-# Use systemctl status or full path match instead
+# Service manager is the primary check; ps fallback uses full-path bracket
+# trick. Never `pgrep -f openclaw` — matches `ssh user@host openclaw ...`.
 
 is_gateway_running() {
-    # Method 1: systemd status (preferred on Linux)
-    if systemctl --user is-active openclaw-gateway 2>/dev/null | grep -q "active"; then
-        return 0
-    fi
-    
-    # Method 2: Full path process match
-    if ps aux | grep -q "[/usr/lib/node_modules/openclaw/dist/index.js] gateway"; then
-        return 0
-    fi
-    
-    # Method 3: macOS launchd
-    if launchctl list 2>/dev/null | grep -q "openclaw"; then
-        return 0
-    fi
-    
+    case "${OS}" in
+        linux)
+            systemctl --user is-active openclaw-gateway 2>/dev/null | grep -q "^active$" && return 0
+            ;;
+        darwin)
+            launchctl print "gui/$(id -u)/ai.openclaw.gateway" 2>/dev/null \
+                | grep -qE "state += running" && return 0
+            ;;
+    esac
+    # Defense-in-depth: full-path match (bracket trick excludes the grep itself)
+    ps aux | grep -q "[o]penclaw/dist/index.js gateway" && return 0
     return 1
 }
 
 get_gateway_pid() {
-    systemctl --user show openclaw-gateway --property=MainPID --value 2>/dev/null || \
-    pgrep -f "openclaw/dist/index.js gateway" 2>/dev/null || echo ""
+    case "${OS}" in
+        linux)
+            systemctl --user show openclaw-gateway --property=MainPID --value 2>/dev/null
+            ;;
+        darwin)
+            launchctl print "gui/$(id -u)/ai.openclaw.gateway" 2>/dev/null \
+                | awk -F' = ' '/pid =/ {gsub(/[^0-9]/, "", $2); print $2; exit}'
+            ;;
+    esac
 }
 
 # ============================================
@@ -183,13 +254,19 @@ get_gateway_pid() {
 # ============================================
 
 get_sudo_prefix() {
-    local npm_prefix=$(npm config get prefix --global 2>/dev/null)
-    
-    if [[ "${npm_prefix}" == "/usr" ]] || [[ "${npm_prefix}" == "/usr/local" ]]; then
-        echo "sudo"
-    else
-        echo ""
-    fi
+    local npm_prefix
+    npm_prefix=$(npm config get prefix --global 2>/dev/null)
+    case "${npm_prefix}" in
+        /opt/homebrew*|/usr/local/Cellar*)
+            # Homebrew (Apple Silicon or Intel) — owned by user, no sudo
+            echo "" ;;
+        /usr|/usr/local)
+            # System Node on Linux — needs sudo (Homebrew Cellar matched first above)
+            echo "sudo" ;;
+        *)
+            # User-level install (nvm, fnm, asdf) — no sudo
+            echo "" ;;
+    esac
 }
 
 # ============================================
@@ -285,8 +362,8 @@ do_backup() {
         return 1
     fi
     
-    local size=$(stat -c%s "${backup_file}" 2>/dev/null || stat -f%z "${backup_file}" 2>/dev/null)
-    if [[ "${size}" -lt 102400 ]]; then
+    local size=$(stat_size "${backup_file}")
+    if [[ "${size:-0}" -lt 102400 ]]; then
         state_log "🔴 RED" "BACKUP: Too small (${size} bytes < 100KB)"
         rm -f "${backup_file}"
         return 1
@@ -305,31 +382,43 @@ do_backup() {
 
 do_stop() {
     state_log "🟢 GREEN" "STOP: Stopping gateway..."
-    
-    # Try CLI first
-    openclaw gateway stop 2>/dev/null || true
+
+    # Try CLI first (cross-platform)
+    run_cmd openclaw gateway stop 2>/dev/null || true
     sleep 5
-    
-    # Verify stopped (use systemctl, NOT pgrep)
-    if systemctl --user is-active openclaw-gateway &>/dev/null; then
-        state_log "🟡 YELLOW" "STOP: Service still active, forcing..."
-        systemctl --user stop openclaw-gateway
-        sleep 3
-    fi
-    
-    # Kill process by full path (not substring match)
-    if ps aux | grep -q "[openclaw/dist/index.js] gateway"; then
-        state_log "🟡 YELLOW" "STOP: Killing gateway process..."
-        pkill -9 -f "openclaw/dist/index.js gateway"
+
+    # Service-manager dispatch
+    case "${OS}" in
+        linux)
+            if systemctl --user is-active openclaw-gateway &>/dev/null; then
+                state_log "🟡 YELLOW" "STOP: Service still active, forcing systemctl stop..."
+                run_cmd systemctl --user stop openclaw-gateway
+                sleep 3
+            fi
+            ;;
+        darwin)
+            # On macOS, bootout unregisters the service from launchd (issue openclaw#26044)
+            # so do_start must re-bootstrap from the plist, not assume loaded state.
+            if launchctl print "gui/$(id -u)/ai.openclaw.gateway" &>/dev/null; then
+                state_log "🟡 YELLOW" "STOP: Forcing launchctl bootout..."
+                run_cmd launchctl bootout "gui/$(id -u)/ai.openclaw.gateway" 2>/dev/null || true
+                sleep 3
+            fi
+            ;;
+    esac
+
+    # Defense-in-depth: full-path kill (bracket trick excludes the grep)
+    if ps aux | grep -q "[o]penclaw/dist/index.js gateway"; then
+        state_log "🟡 YELLOW" "STOP: Killing residual gateway process..."
+        run_cmd pkill -9 -f "openclaw/dist/index.js gateway" 2>/dev/null || true
         sleep 2
     fi
-    
-    # Final check
-    if is_gateway_running; then
+
+    if [[ "${DRY_RUN}" != "1" ]] && is_gateway_running; then
         state_log "🔴 RED" "STOP: Gateway still running"
         return 1
     fi
-    
+
     state_log "🟢 GREEN" "STOP: Gateway stopped"
     write_state "STOPPED" "$(get_backup)" "$(get_prev_version)"
     return 0
@@ -366,23 +455,34 @@ do_upgrade() {
 
 do_regen() {
     state_log "🟢 GREEN" "REGEN: Regenerating service unit..."
-    
-    local port=$(openclaw config get gateway.port --raw 2>/dev/null || echo "18789")
-    
-    if ! openclaw gateway install --force --port "${port}"; then
+
+    local port
+    port=$(openclaw config get gateway.port --raw 2>/dev/null || echo "18789")
+
+    if ! run_cmd openclaw gateway install --force --port "${port}"; then
         state_log "🔴 RED" "REGEN: Service install failed"
         return 1
     fi
-    
-    # Reload systemd
-    systemctl --user daemon-reload 2>/dev/null || true
-    
-    # Verify drop-ins preserved
-    if [[ -d "${HOME}/.config/systemd/user/openclaw-gateway.service.d" ]]; then
-        local dropins=$(ls "${HOME}/.config/systemd/user/openclaw-gateway.service.d"/*.conf 2>/dev/null | wc -l)
-        state_log "🟢 GREEN" "REGEN: ${dropins} drop-in configs preserved"
-    fi
-    
+
+    case "${OS}" in
+        linux)
+            run_cmd systemctl --user daemon-reload 2>/dev/null || true
+            local dropin_dir="${HOME}/.config/systemd/user/openclaw-gateway.service.d"
+            if [[ -d "${dropin_dir}" ]]; then
+                local dropins
+                dropins=$(find "${dropin_dir}" -name '*.conf' -type f 2>/dev/null | wc -l)
+                state_log "🟢 GREEN" "REGEN: ${dropins} systemd drop-in configs preserved"
+            fi
+            ;;
+        darwin)
+            if [[ -f "${PLIST_PATH}" ]]; then
+                state_log "🟢 GREEN" "REGEN: launchd plist present at ${PLIST_PATH}"
+            else
+                state_log "🟡 YELLOW" "REGEN: plist not found — launchctl bootstrap will fail"
+            fi
+            ;;
+    esac
+
     write_state "REGEN" "$(get_backup)" "$(get_prev_version)"
     return 0
 }
@@ -393,16 +493,31 @@ do_regen() {
 
 do_start() {
     state_log "🟢 GREEN" "START: Starting gateway..."
-    
-    openclaw gateway start
+
+    case "${OS}" in
+        linux)
+            run_cmd openclaw gateway start
+            ;;
+        darwin)
+            # On macOS, bootout (in do_stop) unregistered the service. Always
+            # re-bootstrap from the plist before relying on `gateway start`.
+            if [[ -f "${PLIST_PATH}" ]]; then
+                run_cmd launchctl bootstrap "gui/$(id -u)" "${PLIST_PATH}" 2>/dev/null || true
+            fi
+            run_cmd openclaw gateway start
+            ;;
+    esac
+
     sleep 30
-    
-    if ! is_gateway_running; then
+
+    if [[ "${DRY_RUN}" != "1" ]] && ! is_gateway_running; then
         state_log "🔴 RED" "START: Gateway not running after 30s"
         return 1
     fi
-    
-    state_log "🟢 GREEN" "START: Gateway running (PID: $(get_gateway_pid))"
+
+    local pid
+    pid=$(get_gateway_pid 2>/dev/null || echo "?")
+    state_log "🟢 GREEN" "START: Gateway running (PID: ${pid:-?})"
     write_state "STARTED" "$(get_backup)" "$(get_prev_version)"
     return 0
 }
