@@ -291,6 +291,58 @@ get_sudo_prefix() {
 }
 
 # ============================================
+# Version / Channel Resolution (v3)
+# ============================================
+
+resolve_npm_target() {
+    if [[ -n "${TARGET_VERSION}" ]]; then
+        echo "${TARGET_VERSION}"
+        return 0
+    fi
+    case "${CHANNEL}" in
+        stable) echo "latest" ;;
+        beta)   echo "beta" ;;
+        dev)    echo "next" ;;
+        *)      state_log "🔴 RED" "Unknown channel: ${CHANNEL}"; return 1 ;;
+    esac
+}
+
+validate_target() {
+    [[ -n "${TARGET_VERSION}" ]] || return 0
+    if ! npm view openclaw versions --json 2>/dev/null | grep -q "\"${TARGET_VERSION}\""; then
+        state_log "🔴 RED" "Target version ${TARGET_VERSION} not found on npm"
+        return 1
+    fi
+}
+
+# ============================================
+# User Interaction (v3)
+# ============================================
+
+confirm() {
+    local prompt="$1"
+    [[ "${NON_INTERACTIVE}" == "1" ]] && return 0
+    read -r -p "${prompt} [y/N] " ans <&/dev/tty || read -r -p "${prompt} [y/N] " ans
+    [[ "${ans}" =~ ^[Yy]$ ]]
+}
+
+show_changelog_window() {
+    local from_ver="$1"
+    local to_ver="$2"
+    local changelog="${OPENCLAW_DIR}/CHANGELOG.md"
+    if [[ ! -f "${changelog}" ]]; then
+        curl -fsSL https://raw.githubusercontent.com/openclaw/openclaw/main/CHANGELOG.md \
+            -o "${changelog}" 2>/dev/null || return 0
+    fi
+    [[ -f "${changelog}" ]] || return 0
+    awk -v from="## ${from_ver}" -v to="## ${to_ver}" '
+        $0 ~ from { found=1 }
+        found && $0 ~ to && $0 != from { exit }
+        found { print }
+    ' "${changelog}"
+}
+
+# ============================================
 # PRE_CHECK State (🟡 YELLOW)
 # ============================================
 
@@ -342,14 +394,35 @@ do_pre_check() {
     fi
     
     log "PRE_CHECK summary: ${checks_passed} OK, ${checks_failed} FAIL"
-    
+
     if [[ "${checks_failed}" -gt 0 ]]; then
         state_log "🔴 RED" "PRE_CHECK: FAILED"
         return 1
     fi
-    
+
+    # Validate target version if specified
+    if ! validate_target; then
+        state_log "🔴 RED" "PRE_CHECK: Target version invalid"
+        return 1
+    fi
+
+    # Changelog window + operator confirmation
+    local cur_ver
+    cur_ver=$(openclaw --version 2>/dev/null | head -1 | sed 's/^v//')
+    local tgt_ver
+    tgt_ver=$(resolve_npm_target)
+    [[ "${tgt_ver}" == "latest" ]] && tgt_ver=$(npm view openclaw version 2>/dev/null || echo "unknown")
+
+    log "Changes from ${cur_ver:-unknown} to ${tgt_ver:-unknown}:"
+    show_changelog_window "${cur_ver:-unknown}" "${tgt_ver:-unknown}"
+
+    if ! confirm "Proceed with upgrade?"; then
+        state_log "🟡 YELLOW" "PRE_CHECK: User declined — aborting"
+        return 1
+    fi
+
     state_log "🟢 GREEN" "PRE_CHECK: PASSED"
-    write_state "PRE_CHECK" "" "$(openclaw --version 2>/dev/null | head -1)"
+    write_state "PRE_CHECK" "" "${cur_ver:-unknown}"
     return 0
 }
 
@@ -359,11 +432,22 @@ do_pre_check() {
 
 do_backup() {
     state_log "🟢 GREEN" "BACKUP: Creating backup..."
-    
-    local ts=$(date '+%Y%m%d-%H%M%S')
+
+    local ts
+    ts=$(date '+%Y%m%d-%H%M%S')
     local backup_file="${OPENCLAW_DIR}/openclaw-backup-${ts}.tar.gz"
-    
-    # Create backup tarball
+
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        log "[dry-run] would tar: $(tar -C "${HOME}" --ignore-failed-read -czf /dev/null \
+            .openclaw/openclaw.json .openclaw/agents .openclaw/credentials \
+            .openclaw/runtime-secrets.json .openclaw/gateway.env .openclaw/shared-auth \
+            .openclaw/cron .openclaw/devices 2>/dev/null; \
+            tar -C "${HOME}" --ignore-failed-read -tzf /dev/null 2>/dev/null | wc -l) files"
+        log "[dry-run] backup target: ${backup_file}"
+        write_state "BACKUP" "${backup_file}" "$(get_prev_version)"
+        return 0
+    fi
+
     tar -czf "${backup_file}" \
         -C "${HOME}" \
         --ignore-failed-read \
@@ -376,23 +460,24 @@ do_backup() {
         .openclaw/cron \
         .openclaw/devices \
         2>/dev/null || true
-    
-    # Verify backup exists and has content
+
     if [[ ! -f "${backup_file}" ]]; then
         state_log "🔴 RED" "BACKUP: File not created"
         return 1
     fi
-    
-    local size=$(stat_size "${backup_file}")
+
+    local size
+    size=$(stat_size "${backup_file}")
     if [[ "${size:-0}" -lt 102400 ]]; then
         state_log "🔴 RED" "BACKUP: Too small (${size} bytes < 100KB)"
         rm -f "${backup_file}"
         return 1
     fi
-    
-    local file_count=$(tar -tzf "${backup_file}" 2>/dev/null | wc -l)
+
+    local file_count
+    file_count=$(tar -tzf "${backup_file}" 2>/dev/null | wc -l)
     state_log "🟢 GREEN" "BACKUP: ${backup_file} (${size} bytes, ${file_count} files)"
-    
+
     write_state "BACKUP" "${backup_file}" "$(get_prev_version)"
     return 0
 }
@@ -450,22 +535,28 @@ do_stop() {
 # ============================================
 
 do_upgrade() {
-    state_log "🟢 GREEN" "UPGRADE: Installing latest OpenClaw..."
-    
-    local sudo_prefix=$(get_sudo_prefix)
-    local install_cmd="${sudo_prefix} npm install -g openclaw@latest"
-    
-    log "Running: ${install_cmd}"
-    
-    if ! eval "${install_cmd}"; then
+    state_log "🟢 GREEN" "UPGRADE: Installing OpenClaw..."
+
+    local sudo_prefix
+    sudo_prefix=$(get_sudo_prefix)
+    local npm_target
+    npm_target=$(resolve_npm_target)
+
+    local install_args=()
+    [[ -n "${sudo_prefix}" ]] && install_args+=("${sudo_prefix}")
+    install_args+=(npm install -g "openclaw@${npm_target}")
+
+    log "Running: ${install_args[*]}"
+
+    if ! run_cmd "${install_args[@]}"; then
         state_log "🔴 RED" "UPGRADE: Install failed"
         return 1
     fi
-    
-    # Verify new version
-    local new_ver=$(openclaw --version 2>/dev/null | head -1)
+
+    local new_ver
+    new_ver=$(openclaw --version 2>/dev/null | head -1)
     state_log "🟢 GREEN" "UPGRADE: Now at ${new_ver}"
-    
+
     write_state "UPGRADED" "$(get_backup)" "$(get_prev_version)"
     return 0
 }
@@ -600,15 +691,26 @@ do_verify() {
         ((checks_warn++))
     fi
     
-    log "VERIFY summary: ${checks_ok} OK, ${checks_warn} WARN"
-    
-    # Must have at least 2 OK including health
+    # Check 6: Doctor pass count (v3 — configurable threshold)
+    local doctor_passes=0
+    if command -v openclaw &>/dev/null; then
+        doctor_passes=$(with_timeout 300 openclaw doctor --non-interactive 2>&1 | grep -c '✓' || echo 0)
+        log "Doctor checks passed: ${doctor_passes} (threshold: ${MIN_HEALTH_PASS})"
+    fi
+
+    log "VERIFY summary: ${checks_ok} OK, ${checks_warn} WARN, ${doctor_passes} doctor checks"
+
     if [[ "${checks_ok}" -lt 2 ]]; then
         state_log "🔴 RED" "VERIFY: Too few checks passed"
         return 1
     fi
-    
-    state_log "🟢 GREEN" "VERIFY: Passed (${checks_warn} warnings)"
+
+    if [[ "${doctor_passes}" -lt "${MIN_HEALTH_PASS}" ]]; then
+        state_log "🔴 RED" "VERIFY: only ${doctor_passes}/${MIN_HEALTH_PASS} doctor checks passed"
+        return 1
+    fi
+
+    state_log "🟢 GREEN" "VERIFY: Passed (${checks_warn} warnings, ${doctor_passes} doctor checks)"
     write_state "VERIFY" "$(get_backup)" "$(get_prev_version)"
     return 0
 }
@@ -617,12 +719,25 @@ do_verify() {
 # COMPLETE State (🟢 GREEN)
 # ============================================
 
+# Prune old backups, always keeping the most recent (last-known-good guarantee)
+prune_backups() {
+    local newest
+    newest=$(ls -t "${OPENCLAW_DIR}"/openclaw-backup-*.tar.gz 2>/dev/null | head -1)
+    find "${OPENCLAW_DIR}" -maxdepth 1 -name 'openclaw-backup-*.tar.gz' \
+        -mtime "+${RETAIN_DAYS}" ! -path "${newest}" -delete 2>/dev/null || true
+}
+
 do_complete() {
     state_log "🟢 GREEN" "COMPLETE: Upgrade finished successfully"
-    
+
     log "Backup retained at: $(get_backup)"
     log "Run 'openclaw-upgrade --rollback' if issues occur"
-    
+
+    if [[ "${DRY_RUN}" != "1" ]]; then
+        prune_backups
+        log "Pruned backups older than ${RETAIN_DAYS} days (kept most recent)"
+    fi
+
     write_state "COMPLETE" "$(get_backup)" "$(get_prev_version)"
     return 0
 }
@@ -633,45 +748,54 @@ do_complete() {
 
 do_rollback() {
     state_log "🔴 RED" "ROLLBACK: Starting rollback..."
-    
-    local backup=$(get_backup)
-    local prev=$(get_prev_version)
-    
+
+    local backup
+    backup=$(get_backup)
+    local prev
+    prev=$(get_prev_version)
+
+    if ! confirm "About to rollback to ${prev:-unknown}. Continue?"; then
+        state_log "🟡 YELLOW" "ROLLBACK: Cancelled by user"
+        return 1
+    fi
+
     # Stop if running
     if is_gateway_running; then
-        openclaw gateway stop 2>/dev/null || true
+        run_cmd openclaw gateway stop 2>/dev/null || true
         sleep 3
     fi
-    
+
     # Restore backup
     if [[ -n "${backup}" ]] && [[ -f "${backup}" ]]; then
         state_log "🟢 GREEN" "ROLLBACK: Restoring ${backup}"
-        tar -xzf "${backup}" -C "${HOME}"
+        run_cmd tar -xzf "${backup}" -C "${HOME}"
     else
         state_log "🔴 RED" "ROLLBACK: No backup found!"
         return 1
     fi
-    
+
     # Downgrade package
     if [[ -n "${prev}" ]] && [[ "${prev}" != "unknown" ]]; then
-        local sudo_prefix=$(get_sudo_prefix)
+        local sudo_prefix
+        sudo_prefix=$(get_sudo_prefix)
         state_log "🟡 YELLOW" "ROLLBACK: Downgrading to ${prev}"
-        eval "${sudo_prefix} npm install -g openclaw@${prev}" || true
+        run_cmd "${sudo_prefix}" npm install -g "openclaw@${prev}" 2>/dev/null || true
     fi
-    
-    # Regenerate and restart
-    local port=$(openclaw config get gateway.port --raw 2>/dev/null || echo "18789")
-    openclaw gateway install --force --port "${port}" 2>/dev/null || true
-    openclaw gateway start 2>/dev/null || true
+
+    # Regenerate and restart (cross-platform via CLI)
+    local port
+    port=$(openclaw config get gateway.port --raw 2>/dev/null || echo "18789")
+    run_cmd openclaw gateway install --force --port "${port}" 2>/dev/null || true
+    run_cmd openclaw gateway start 2>/dev/null || true
     sleep 30
-    
+
     # Verify rollback
     if openclaw gateway health &>/dev/null; then
         state_log "🟢 GREEN" "ROLLBACK: Complete, gateway healthy"
     else
         state_log "🟡 YELLOW" "ROLLBACK: Complete, may need manual fix"
     fi
-    
+
     write_state "IDLE" "" ""
     return 0
 }
@@ -734,31 +858,69 @@ run_upgrade() {
 }
 
 # ============================================
-# CLI Interface
+# CLI Interface (v3)
 # ============================================
 
 show_status() {
-    local state=$(read_state)
-    local name=$(get_state)
+    local state
+    state=$(read_state)
+    local name
+    name=$(get_state)
     local indicator="🟢 GREEN"
-    
+
     case "${name}" in
         FAILED)  indicator="🔴 RED" ;;
         PRE_CHECK|VERIFY) indicator="🟡 YELLOW" ;;
     esac
-    
+
     echo "${indicator} State: ${name}"
     echo "   Backup: $(get_backup)"
     echo "   Prev:   $(get_prev_version)"
     echo "   Log:    ${LOG_FILE}"
+    echo "   OS:     ${OS:-unknown}"
+    echo "   Flags:  DRY_RUN=${DRY_RUN} NON_INTERACTIVE=${NON_INTERACTIVE} CHANNEL=${CHANNEL}"
 }
 
-case "${1:-}" in
-    --status)  show_status ;;
-    --resume)  run_upgrade ;;
-    --rollback) do_rollback ;;
-    "")        run_upgrade ;;
-    *)         echo "Usage: $0 [--status|--resume|--rollback]" ;;
+show_usage() {
+    cat <<'USAGE'
+Usage: openclaw-upgrade [options]
+
+Options:
+  --status                   Show current state and exit
+  --resume                   Resume from .upgrade-state checkpoint
+  --rollback                 Force rollback to last BACKUP
+  --dry-run                  Preview actions without executing
+  --non-interactive          Skip all prompts (auto-yes for rollback)
+  --target-version VERSION   Upgrade to specific version (validated against npm)
+  --channel {stable,beta,dev} Use npm dist-tag (default: stable)
+  --retain-days N            Prune backups older than N days (default: 7)
+  --min-health-pass N        Min doctor checks required to pass VERIFY (default: 4)
+USAGE
+}
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --status)          ACTION="status"; shift ;;
+        --resume)          ACTION="resume"; shift ;;
+        --rollback)        ACTION="rollback"; shift ;;
+        --dry-run)         DRY_RUN=1; shift ;;
+        --non-interactive) NON_INTERACTIVE=1; shift ;;
+        --target-version)  TARGET_VERSION="$2"; shift 2 ;;
+        --channel)         CHANNEL="$2"; shift 2 ;;
+        --retain-days)     RETAIN_DAYS="$2"; shift 2 ;;
+        --min-health-pass) MIN_HEALTH_PASS="$2"; shift 2 ;;
+        -h|--help)         ACTION="help"; shift ;;
+        *)                 ACTION="help"; shift ;;
+    esac
+done
+
+case "${ACTION:-run}" in
+    status)    show_status ;;
+    resume)    run_upgrade ;;
+    rollback)  do_rollback ;;
+    help)      show_usage ;;
+    run)       run_upgrade ;;
 esac
 ```
 
@@ -774,7 +936,7 @@ esac
 | REGEN | 🟢 GREEN | No | Yes |
 | STARTED | 🟢 GREEN | No | Yes |
 | VERIFY | 🟡 YELLOW | Yes | Optional |
-| COMPLETE | 🟢 GREEN | No | Backup retained 7 days |
+| COMPLETE | 🟢 GREEN | No | Backup retained per `--retain-days` (default 7) |
 | FAILED | 🔴 RED | → Rollback | Yes |
 
 ## Doctor Warnings (🟡 YELLOW - Not Failures)
