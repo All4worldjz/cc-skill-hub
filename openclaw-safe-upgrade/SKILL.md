@@ -1,11 +1,13 @@
 ---
 name: openclaw-safe-upgrade
-description: Use when upgrading OpenClaw gateway. State machine model with checkpoint recovery. Color-coded states (green/yellow/red). Covers pre-check, backup, upgrade, verification, rollback. Platform-agnostic. ClawHub security compliant.
+description: Use when upgrading OpenClaw gateway on Linux or macOS. State machine with checkpoint recovery, color-coded states, dry-run preview, target-version/channel selection, changelog window, backup retention, configurable health threshold. Cross-platform first-class (systemd + launchd). ClawHub security compliant.
 ---
 
-# OpenClaw Safe Upgrade Skill (State Machine v2)
+# OpenClaw Safe Upgrade Skill (State Machine v3)
 
-Checkpoint-based upgrade with color-coded state indicators and atomic rollback.
+> **Version:** 3.0.0 (2026-05-01) — for v2, see `git show v2.0.0:openclaw-safe-upgrade/SKILL.md`
+
+Checkpoint-based upgrade with color-coded state indicators, atomic rollback, and full Linux + macOS parity.
 
 ## State Indicators
 
@@ -41,22 +43,39 @@ Checkpoint-based upgrade with color-coded state indicators and atomic rollback.
 
 | Dependency | Platform | Purpose | Fallback |
 |------------|----------|---------|----------|
-| sudo | Linux | npm global install | User-level npm |
+| sudo | Linux (system Node) | npm global install | User-level npm |
 | timeout | Linux | Command timeout guard | Proceed without |
 | gtimeout | macOS (coreutils) | Command timeout guard | Proceed without |
 
-### Sudo Detection
+### Platform Detection
+
+The script dispatches all service-manager and shell-utility calls on `${OS}`. Both Linux and macOS are first-class — no fallback patterns.
+
+| Operation | Linux | Darwin (macOS) |
+|-----------|-------|----------------|
+| Service running? | `systemctl --user is-active openclaw-gateway` | `launchctl print "gui/$(id -u)/ai.openclaw.gateway"` |
+| Start service | `systemctl --user start openclaw-gateway` | `launchctl bootstrap "gui/$(id -u)" <plist>` |
+| Stop service | `systemctl --user stop openclaw-gateway` | `launchctl bootout "gui/$(id -u)/ai.openclaw.gateway"` |
+| Drop-in path | `~/.config/systemd/user/openclaw-gateway.service.d/` | `~/Library/LaunchAgents/ai.openclaw.gateway.plist` |
+| stat size | `stat -c%s` | `stat -f%z` |
+| sed in-place | `sed -i 's/x/y/' f` | `sed -i '' 's/x/y/' f` |
+
+### Sudo Detection (cross-platform)
 
 ```bash
 # Detect if npm global install needs sudo
 NPM_GLOBAL_DIR=$(npm config get prefix --global)
-if [[ "${NPM_GLOBAL_DIR}" == "/usr" ]] || [[ "${NPM_GLOBAL_DIR}" == "/usr/local" ]]; then
-    # System Node installation - needs sudo
-    SUDO_NPM="sudo"
-else
-    # User-level installation - no sudo needed
-    SUDO_NPM=""
-fi
+case "${NPM_GLOBAL_DIR}" in
+    /usr|/usr/local)
+        # System Node (Linux) — needs sudo
+        SUDO_NPM="sudo" ;;
+    /opt/homebrew*|/usr/local/Cellar*)
+        # Homebrew on Apple Silicon or Intel — owned by user, no sudo
+        SUDO_NPM="" ;;
+    *)
+        # User-level install (nvm, fnm, etc.) — no sudo
+        SUDO_NPM="" ;;
+esac
 ```
 
 ## Secrets Management
